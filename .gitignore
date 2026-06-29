@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Compiled CUDA / C extensions (platform-specific — rebuild via KVzip/csrc/build.py)
+*.so
+KVzip/build/
+KVzip/csrc/build/
+
+# Experiment outputs
+batch_results/
+KVzip/results/*/
+*.json.tmp
+
+# LaTeX intermediates
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+missfont.log
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Stray backups
+*.bak
+pyproject.toml.bak
+
+# Original paper PDF — not redistributed (copyright belongs to the authors/NeurIPS)
+KVZIPoriginal.pdf
+
+# Report / document sources and build artifacts — not tracked in the code repo
+*.pdf
+*.tex
+*.html
+*.sty

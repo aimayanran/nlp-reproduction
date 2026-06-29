@@ -1,0 +1,352 @@
+diff --git a/attention/attn.py b/attention/attn.py
+index eeb07ff..d5be692 100644
+--- a/attention/attn.py
++++ b/attention/attn.py
+@@ -10,9 +10,54 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention
+ from transformers.modeling_flash_attention_utils import _flash_attention_forward, FlashAttentionKwargs
+ from transformers.processing_utils import Unpack
+ 
+-from flash_attn import flash_attn_varlen_func
++try:
++    from flash_attn import flash_attn_varlen_func
++    _HAS_FLASH_ATTN = True
++except ImportError:
++    _HAS_FLASH_ATTN = False
++    import torch.nn.functional as F
++
++if not _HAS_FLASH_ATTN:
++    import transformers.modeling_flash_attention_utils as _fa_utils
++    _fa_utils._flash_supports_window_size = False
++
+ from utils.func import TimeStamp
+ 
++
++def _fallback_varlen_attn(query, key, value, cu_seqlens_q, cu_seqlens_k,
++                         max_seqlen_q, max_seqlen_k, dropout_p, causal):
++    """Fallback for flash_attn_varlen_func using PyTorch SDPA"""
++    n_group = query.size(-2)
++    dim = query.size(-1)
++    n_heads_kv = len(cu_seqlens_k) - 1
++
++    outputs = []
++    q_start_idx = 0
++    causal_bool = bool(causal)
++    for h in range(n_heads_kv):
++        q_end_idx = int(cu_seqlens_q[h + 1])
++        k_start_idx = int(cu_seqlens_k[h])
++        k_end_idx = int(cu_seqlens_k[h + 1])
++
++        q_h = query[q_start_idx:q_end_idx]
++        k_h = key[k_start_idx:k_end_idx]
++        v_h = value[k_start_idx:k_end_idx]
++
++        q_h = q_h.unsqueeze(0).transpose(1, 2)
++        k_h = k_h.unsqueeze(0).transpose(1, 2)
++        v_h = v_h.unsqueeze(0).transpose(1, 2)
++
++        out = F.scaled_dot_product_attention(
++            q_h, k_h, v_h,
++            dropout_p=dropout_p,
++            is_causal=causal_bool and (q_end_idx - q_start_idx) > 1,
++        )
++        out = out.transpose(1, 2).squeeze(0)
++        outputs.append(out)
++        q_start_idx = q_end_idx
++
++    return torch.cat(outputs, dim=0)
++
+ logger = logging.get_logger(__name__)
+ 
+ 
+@@ -57,36 +102,49 @@ def llama_qwen_attn_forward(
+         query_states, key_states, value_states, info = past_key_value.prepare(
+             query_states, key_states, value_states, self.layer_idx)
+ 
+-        # bsz x head x seq, group, dim
+-        attn_output = flash_attn_varlen_func(
+-            query_states,
+-            key_states,
+-            value_states,
+-            cu_seqlens_q=info["cu_len_q"],
+-            cu_seqlens_k=info["cu_len_k"],
+-            max_seqlen_q=info["max_len_q"],
+-            max_seqlen_k=info["max_len_k"],
+-            dropout_p=dropout_rate,
+-            causal=True,
+-        )
++        if _HAS_FLASH_ATTN:
++            attn_output = flash_attn_varlen_func(
++                query_states,
++                key_states,
++                value_states,
++                cu_seqlens_q=info["cu_len_q"],
++                cu_seqlens_k=info["cu_len_k"],
++                max_seqlen_q=info["max_len_q"],
++                max_seqlen_k=info["max_len_k"],
++                dropout_p=dropout_rate,
++                causal=True,
++            )
++        else:
++            attn_output = _fallback_varlen_attn(
++                query_states, key_states, value_states,
++                info["cu_len_q"], info["cu_len_k"],
++                info["max_len_q"], info["max_len_k"],
++                dropout_rate, causal=True)
+         attn_output = attn_output.view(bsz, self.config.num_key_value_heads, q_len,
+                                        self.num_key_value_groups, self.head_dim).transpose(1, 2)
+ 
+     else:
+-        query_states = query_states.transpose(1, 2)  # bsz, seq, head, dim
+-        key_states = key_states.transpose(1, 2)  # bsz, seq, head_kv, dim
+-        value_states = value_states.transpose(1, 2)
+-
+-        attn_output = _flash_attention_forward(
+-            query_states,
+-            key_states,
+-            value_states,
+-            None,  # attention_mask
+-            q_len,
+-            dropout=dropout_rate,
+-            sliding_window=getattr(self, "sliding_window", None),
+-            is_causal=self.is_causal,
+-        )  # bsz, seq, head, dim
++        if _HAS_FLASH_ATTN:
++            query_states = query_states.transpose(1, 2)  # bsz, seq, head, dim
++            key_states = key_states.transpose(1, 2)
++            value_states = value_states.transpose(1, 2)
++            attn_output = _flash_attention_forward(
++                query_states, key_states, value_states,
++                None, q_len, dropout=dropout_rate,
++                sliding_window=getattr(self, "sliding_window", None),
++                is_causal=self.is_causal,
++            )
++        else:
++            # manually expand kv heads for GQA
++            n_groups = query_states.size(1) // key_states.size(1)
++            key_states = key_states.repeat_interleave(n_groups, dim=1)
++            value_states = value_states.repeat_interleave(n_groups, dim=1)
++            attn_output = F.scaled_dot_product_attention(
++                query_states, key_states, value_states,
++                dropout_p=dropout_rate,
++                is_causal=self.is_causal,
++            )
++            attn_output = attn_output.transpose(1, 2).contiguous()
+     ###################################################################
+ 
+     attn_output = attn_output.contiguous().view(bsz, q_len, -1)
+@@ -161,54 +219,59 @@ def gemma3_attn_forward(
+         query_states, key_states, value_states, info = past_key_value.prepare(
+             query_states, key_states, value_states, self.layer_idx)
+ 
+-        # bsz x head x seq, group, dim
+-        attn_output = flash_attn_varlen_func(
+-            query_states,
+-            key_states,
+-            value_states,
+-            cu_seqlens_q=info["cu_len_q"],
+-            cu_seqlens_k=info["cu_len_k"],
+-            max_seqlen_q=info["max_len_q"],
+-            max_seqlen_k=info["max_len_k"],
+-            dropout_p=0.0,
+-            causal=True,
+-        )
++        if _HAS_FLASH_ATTN:
++            attn_output = flash_attn_varlen_func(
++                query_states,
++                key_states,
++                value_states,
++                cu_seqlens_q=info["cu_len_q"],
++                cu_seqlens_k=info["cu_len_k"],
++                max_seqlen_q=info["max_len_q"],
++                max_seqlen_k=info["max_len_k"],
++                dropout_p=0.0,
++                causal=True,
++            )
++        else:
++            attn_output = _fallback_varlen_attn(
++                query_states, key_states, value_states,
++                info["cu_len_q"], info["cu_len_k"],
++                info["max_len_q"], info["max_len_k"],
++                0.0, causal=True)
+ 
+         attn_output = attn_output.view(bsz, self.config.num_key_value_heads, q_len,
+                                        self.num_key_value_groups, self.head_dim).transpose(1, 2)
+         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+         attn_output = self.o_proj(attn_output)
+     else:
+-        # FA2 uses non-transposed inputs
+-        query_states = query_states.transpose(1, 2)
+-        key_states = key_states.transpose(1, 2)
+-        value_states = value_states.transpose(1, 2)
+-
+-        # See `effective_seq_len` in `GemmaDecoderLayer.forward`;
+-        # current implementation sets `effective_seq_len` to be max(cache_position.shape[0], sliding_window),
+-        # which would only work for 1 token generation case.
+-        # In general, `effective_seq_len` should be cache_position.shape[0] + sliding_window - 1
+-        #
+-        # Here, we fix it by setting attention_mask to None.
+-        attention_mask = None
+-
+-        # FA2 always relies on the value set in the module, so remove it if present in kwargs to avoid passing it twice
+-        kwargs.pop("is_causal", None)
+-
+-        attn_output = _flash_attention_forward(
+-            query_states,
+-            key_states,
+-            value_states,
+-            attention_mask,
+-            query_length=seq_len,
+-            is_causal=self.is_causal,
+-            dropout=self.attention_dropout if self.training else 0.0,
+-            softmax_scale=self.scaling,
+-            sliding_window=self.sliding_window,
+-            softcap=None,
+-            target_dtype=None,
+-            **kwargs,
+-        )
++        if _HAS_FLASH_ATTN:
++            # FA2 uses non-transposed inputs
++            query_states = query_states.transpose(1, 2)
++            key_states = key_states.transpose(1, 2)
++            value_states = value_states.transpose(1, 2)
++
++            # See `effective_seq_len` in `GemmaDecoderLayer.forward`;
++            attention_mask = None
++            kwargs.pop("is_causal", None)
++
++            attn_output = _flash_attention_forward(
++                query_states, key_states, value_states,
++                attention_mask, query_length=seq_len,
++                is_causal=self.is_causal,
++                dropout=self.attention_dropout if self.training else 0.0,
++                softmax_scale=self.scaling,
++                sliding_window=self.sliding_window,
++                softcap=None, target_dtype=None, **kwargs,
++            )
++        else:
++            n_groups = query_states.size(1) // key_states.size(1)
++            key_states = key_states.repeat_interleave(n_groups, dim=1)
++            value_states = value_states.repeat_interleave(n_groups, dim=1)
++            attn_output = F.scaled_dot_product_attention(
++                query_states, key_states, value_states,
++                dropout_p=self.attention_dropout if self.training else 0.0,
++                is_causal=self.is_causal,
++            )
++            attn_output = attn_output.transpose(1, 2)
+ 
+         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+         attn_output = self.o_proj(attn_output)
+diff --git a/csrc/build.py b/csrc/build.py
+index a674d8d..c6acae0 100644
+--- a/csrc/build.py
++++ b/csrc/build.py
+@@ -19,6 +19,24 @@ from torch.utils.cpp_extension import (
+ # package name managed by pip, which can be remove by `pip uninstall tiny_pkg`
+ PACKAGE_NAME = "tiny_pkg"
+ 
++
++def _nvidia_include_dirs():
++    """Locate nvidia-* wheel include dirs in the active environment (instead of hardcoding)."""
++    import site
++    libs = ["cusparse", "cublas", "cusolver", "cuda_runtime", "cufft", "curand", "cusparselt"]
++    roots = list(site.getsitepackages())
++    if hasattr(site, "getusersitepackages"):
++        roots.append(site.getusersitepackages())
++    for root in roots:
++        base = os.path.join(root, "nvidia")
++        if not os.path.isdir(base):
++            continue
++        dirs = [os.path.join(base, lib, "include") for lib in libs
++                if os.path.isdir(os.path.join(base, lib, "include"))]
++        if dirs:
++            return dirs
++    return []
++
+ ext_modules = []
+ generator_flag = []
+ cc_flag = []
+@@ -30,6 +48,10 @@ cc_flag.append("arch=compute_80,code=sm_80")
+ cc_flag.append("-gencode")
+ cc_flag.append("arch=compute_90,code=sm_90")
+ 
++# 3. Target NVIDIA RTX 5060 (Blackwell)
++cc_flag.append("-gencode")
++cc_flag.append("arch=compute_120,code=sm_120")
++
+ 
+ # helper function to get cuda version
+ def get_cuda_bare_metal_version(cuda_dir):
+@@ -82,7 +104,7 @@ ext_modules.append(
+         include_dirs=[
+             Path(this_dir) / "csrc",
+             Path(this_dir) / "include",
+-            # Path(this_dir) / "some" / "thing" / "more",
++            *_nvidia_include_dirs(),
+         ],
+     ))
+ 
+diff --git a/model/load.py b/model/load.py
+index 902a77f..c5fbb27 100644
+--- a/model/load.py
++++ b/model/load.py
+@@ -1,4 +1,4 @@
+-import torch
++import os, torch
+ from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM
+ 
+ 
+@@ -29,6 +29,10 @@ def get_model_id(name: str):
+ 
+     elif name.startswith("qwen3-"):
+         assert size in ["0.6", "1.7", "4", "8", "14", "32"], "Model is not supported!"
++        local_path = os.environ.get("KVZIP_MODEL", "")
++        if local_path and os.path.isdir(local_path):
++            print(f"  [Loading from local: {local_path}]")
++            return local_path
+         return f"Qwen/Qwen3-{size}B"
+ 
+     elif name.startswith("gemma3-"):
+@@ -54,11 +58,17 @@ def load_model(model_name: str, **kwargs):
+             }
+             config.max_position_embeddings = 131072
+ 
++        try:
++            import flash_attn
++            attn_impl = 'flash_attention_2'
++        except ImportError:
++            attn_impl = 'sdpa'
++            print(f"  [flash_attn not available, using {attn_impl}]")
+         model = AutoModelForCausalLM.from_pretrained(
+             model_id,
+             torch_dtype="auto",
+             device_map="auto",
+-            attn_implementation='flash_attention_2',
++            attn_implementation=attn_impl,
+             config=config,
+         )
+         tokenizer = AutoTokenizer.from_pretrained(model_id)
+diff --git a/model/template.py b/model/template.py
+index 94cc4c9..4791bf7 100644
+--- a/model/template.py
++++ b/model/template.py
+@@ -14,8 +14,6 @@ def template(model_name, task):
+         prefix += "<|im_start|>user\n"
+ 
+         postfix = "<|im_end|>\n<|im_start|>assistant\n"
+-        if "qwen3-" in model_name:
+-            postfix += "<think>\n\n</think>\n\n"
+ 
+     elif model_name.startswith("gemma3") or model_name.startswith("gemma-3"):
+         prefix = "<bos><start_of_turn>user\n"
+diff --git a/model/wrapper.py b/model/wrapper.py
+index b5ffd75..5464669 100644
+--- a/model/wrapper.py
++++ b/model/wrapper.py
+@@ -160,6 +160,7 @@ class ModelKVzip():
+                 max_size = 190000
+                 kv = RetainHybridCache(self.model.model, evict_range, max_size)
+             elif self.kv_type == "original":
++                from transformers import DynamicCache
+                 kv = DynamicCache()
+                 kv.pruned, kv.get_score = False, False
+             else:
